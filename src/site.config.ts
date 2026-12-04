@@ -7,8 +7,8 @@ export const site = {
   location: 'Mexico City, MX',
   email: 'franz_val@hotmail.com',
   links: {
-    github: 'https://github.com/your-user',
-    linkedin: 'https://www.linkedin.com/in/your-user',
+    github: 'https://github.com/FranzValerio',
+    linkedin: 'https://www.linkedin.com/in/pkauu15',
   },
   skills: {
     'Data & analysis': ['Python', 'pandas', 'SQL', 'Plotly', 'Power BI'],

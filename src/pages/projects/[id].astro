@@ -1,6 +1,10 @@
 ---
 import { getCollection, render } from 'astro:content';
 import Base from '../../layouts/Base.astro';
+import F1Telemetry from '../../components/F1Telemetry.astro';
+
+// Interactive demos, keyed by project file name.
+const demos = { 'f1-telemetry': F1Telemetry } as const;
 
 export async function getStaticPaths() {
   const projects = await getCollection('projects');
@@ -9,6 +13,7 @@ export async function getStaticPaths() {
 
 const { project } = Astro.props;
 const { Content } = await render(project);
+const Demo = demos[project.id as keyof typeof demos];
 const { title, summary, category, status, stack, repo, demo } = project.data;
 const statusLabel = { live: 'Live', 'in-progress': 'In progress', planned: 'Planned' }[status];
 ---
@@ -29,8 +34,7 @@ const statusLabel = { live: 'Live', 'in-progress': 'In progress', planned: 'Plan
     </div>
   )}
 
-  <!-- The interactive dashboard for each project will go here. -->
-  <div class="demo-slot" id="demo">Interactive demo coming soon.</div>
+  {Demo ? <Demo /> : <div class="demo-slot" id="demo">Interactive demo coming soon.</div>}
 
   <article class="prose">
     <Content />

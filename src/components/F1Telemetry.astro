@@ -1,0 +1,299 @@
+---
+// Interactive lap comparison. Reads files written by scripts/f1/export_telemetry.py
+// from /data/f1/ (public/data/f1/ in the repo).
+---
+<section class="f1" aria-label="F1 lap comparison">
+  <div class="f1-controls">
+    <label for="f1-session">Session</label>
+    <select id="f1-session" disabled><option>Loading…</option></select>
+  </div>
+
+  <p class="f1-empty" hidden>
+    No sessions exported yet. Run <code>scripts/f1/export_telemetry.py</code> and push the files in
+    <code>public/data/f1/</code>.
+  </p>
+
+  <div class="f1-body" hidden>
+    <div class="f1-top">
+      <figure class="f1-panel">
+        <figcaption>
+          <strong>Who was faster where</strong>
+          <span>Track split into sections, colored by the faster driver</span>
+        </figcaption>
+        <div id="f1-track" class="f1-track" role="img" aria-label="Track map colored by faster driver per section"></div>
+      </figure>
+
+      <div class="f1-panel">
+        <div class="f1-legend" id="f1-legend"></div>
+        <table class="f1-table">
+          <thead>
+            <tr><th scope="col">Driver</th><th scope="col">Lap</th><th scope="col">S1</th><th scope="col">S2</th><th scope="col">S3</th><th scope="col">Top speed</th></tr>
+          </thead>
+          <tbody id="f1-table-body"></tbody>
+        </table>
+        <p class="f1-note" id="f1-meta"></p>
+      </div>
+    </div>
+
+    <figure class="f1-panel">
+      <figcaption>
+        <strong>Telemetry around the lap</strong>
+        <span>Hover to compare at any point · scroll or pinch on the chart to zoom into a corner</span>
+      </figcaption>
+      <div id="f1-telemetry" class="f1-telemetry" role="img" aria-label="Speed, throttle, braking and gap along the lap"></div>
+    </figure>
+  </div>
+</section>
+
+<style is:global>
+  /* Global (not scoped) so the HTML the script builds gets these styles too. */
+  .f1 {
+    --series-1: #338ced;
+    --series-2: #e76624;
+    --neutral: #98a2ad;
+    margin: 32px 0 40px;
+  }
+  .f1-controls { display: flex; align-items: center; gap: 12px; margin-bottom: 20px; flex-wrap: wrap; }
+  .f1-controls label { font-size: 14px; color: var(--muted); }
+  .f1-controls select {
+    font: inherit; font-size: 15px; color: var(--text); background: var(--surface);
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; max-width: 100%;
+  }
+  .f1-empty { border: 1px dashed var(--border); border-radius: var(--radius); padding: 32px; color: var(--muted); text-align: center; }
+  .f1-top { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 20px; margin-bottom: 20px; }
+  .f1-panel { margin: 0; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px 20px; }
+  .f1-panel figcaption { display: flex; flex-direction: column; gap: 2px; margin-bottom: 8px; }
+  .f1-panel figcaption span { font-size: 13px; color: var(--muted); }
+  .f1-track { width: 100%; height: 300px; }
+  .f1-telemetry { width: 100%; height: 640px; }
+  .f1-legend { display: flex; flex-direction: column; gap: 10px; margin-bottom: 16px; }
+  .f1-chip { display: flex; align-items: baseline; gap: 10px; }
+  .f1-swatch { width: 14px; height: 4px; border-radius: 2px; align-self: center; flex: none; }
+  .f1-chip b { font-family: var(--mono); }
+  .f1-chip span { color: var(--muted); font-size: 14px; }
+  .f1-table { width: 100%; border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; }
+  .f1-table th { text-align: left; color: var(--muted); font-weight: 500; padding: 6px 8px 6px 0; border-bottom: 1px solid var(--border); }
+  .f1-table td { padding: 8px 8px 8px 0; border-bottom: 1px solid var(--border); }
+  .f1-table th, .f1-table td { white-space: nowrap; }
+  .f1-table td.best { font-weight: 700; }
+  .f1-note { font-size: 12px; color: var(--muted); margin: 12px 0 0; }
+  @media (max-width: 760px) {
+    .f1-top { grid-template-columns: 1fr; }
+    .f1-telemetry { height: 560px; }
+    .f1-table { font-size: 13px; display: block; overflow-x: auto; }
+  }
+</style>
+
+<script>
+  import * as echarts from 'echarts/core';
+  import { LineChart } from 'echarts/charts';
+  import { GridComponent, TooltipComponent, AxisPointerComponent, DataZoomComponent } from 'echarts/components';
+  import { CanvasRenderer } from 'echarts/renderers';
+
+  echarts.use([LineChart, GridComponent, TooltipComponent, AxisPointerComponent, DataZoomComponent, CanvasRenderer]);
+
+  type Driver = {
+    code: string; name: string; team: string; lapTime: string; lapSeconds: number;
+    topSpeed: number; fullThrottlePct: number; sectors: (number | null)[];
+  };
+  type Channels = { speed: number[]; throttle: number[]; brake: number[]; gear: number[] };
+  type Comparison = {
+    event: string; session: string; date: string | null; source: string;
+    drivers: [Driver, Driver]; distance: number[]; gap: number[];
+    telemetry: Record<string, Channels>;
+    track: { x: number[]; y: number[]; miniSectorEdges: number[]; faster: string[] };
+  };
+  type IndexItem = { id: string; label: string; file: string };
+
+  const root = document.querySelector<HTMLElement>('.f1')!;
+  const css = getComputedStyle(root);
+  const COLORS = [css.getPropertyValue('--series-1').trim(), css.getPropertyValue('--series-2').trim()];
+  const NEUTRAL = css.getPropertyValue('--neutral').trim();
+  const TEXT = '#e6e8eb';
+  const MUTED = '#98a2ad';
+  const GRID_LINE = '#262d36';
+
+  const select = root.querySelector<HTMLSelectElement>('#f1-session')!;
+  const body = root.querySelector<HTMLElement>('.f1-body')!;
+  const empty = root.querySelector<HTMLElement>('.f1-empty')!;
+  const trackChart = echarts.init(root.querySelector<HTMLElement>('#f1-track')!);
+  const telChart = echarts.init(root.querySelector<HTMLElement>('#f1-telemetry')!);
+  window.addEventListener('resize', () => { trackChart.resize(); telChart.resize(); });
+
+  const fmtGap = (s: number) => `${s >= 0 ? '+' : '−'}${Math.abs(s).toFixed(3)} s`;
+
+  function renderSummary(d: Comparison) {
+    const [a, b] = d.drivers;
+    const legend = root.querySelector('#f1-legend')!;
+    legend.innerHTML = d.drivers.map((drv, i) => `
+      <div class="f1-chip">
+        <span class="f1-swatch" style="background:${COLORS[i]}"></span>
+        <b>${drv.code}</b>
+        <span>${drv.name} · ${drv.team}</span>
+      </div>`).join('') +
+      `<div class="f1-chip"><span>${b.code} is ${(b.lapSeconds - a.lapSeconds).toFixed(3)} s slower over the lap.</span></div>`;
+
+    const best = [0, 1, 2].map((s) => Math.min(...d.drivers.map((x) => x.sectors[s] ?? Infinity)));
+    root.querySelector('#f1-table-body')!.innerHTML = d.drivers.map((drv, i) => `
+      <tr>
+        <td><span class="f1-swatch" style="display:inline-block;margin-right:8px;vertical-align:middle;background:${COLORS[i]}"></span>${drv.code}</td>
+        <td class="${i === 0 ? 'best' : ''}">${drv.lapTime}</td>
+        ${drv.sectors.map((s, k) => `<td class="${s !== null && s === best[k] ? 'best' : ''}">${s === null ? '–' : s.toFixed(3)}</td>`).join('')}
+        <td>${drv.topSpeed} km/h</td>
+      </tr>`).join('');
+
+    root.querySelector('#f1-meta')!.textContent =
+      `${d.event} · ${d.session}${d.date ? ` · ${d.date}` : ''}. Fastest lap of each driver. Bold = best. Source: ${d.source}.`;
+  }
+
+  function renderTrack(d: Comparison) {
+    const { x, y, miniSectorEdges: edges, faster } = d.track;
+    const codes = d.drivers.map((dr) => dr.code);
+    // One series per driver: points inside a section that driver won, gaps elsewhere.
+    const series = codes.map((code, i) => {
+      const data: (number[] | string)[] = x.map(() => '-');
+      faster.forEach((winner, s) => {
+        if (winner !== code) return;
+        for (let k = edges[s]; k <= edges[s + 1]; k++) data[k] = [x[k], y[k]];
+      });
+      return {
+        name: code, type: 'line', data, showSymbol: false, connectNulls: false,
+        lineStyle: { width: 5, color: COLORS[i], cap: 'round' }, itemStyle: { color: COLORS[i] },
+        silent: true, z: 2,
+      };
+    });
+    const xs = [Math.min(...x), Math.max(...x)];
+    const ys = [Math.min(...y), Math.max(...y)];
+    const half = Math.max(xs[1] - xs[0], ys[1] - ys[0]) / 2 * 1.08;
+    const cx = (xs[0] + xs[1]) / 2, cy = (ys[0] + ys[1]) / 2;
+    trackChart.setOption({
+      animation: false,
+      grid: { left: 0, right: 0, top: 0, bottom: 0, containLabel: false },
+      xAxis: { type: 'value', show: false, min: cx - half, max: cx + half },
+      yAxis: { type: 'value', show: false, min: cy - half, max: cy + half },
+      series: [
+        { type: 'line', data: x.map((v, k) => [v, y[k]]), showSymbol: false, silent: true,
+          lineStyle: { width: 9, color: '#0e1116' }, z: 1 },
+        ...series,
+      ],
+    }, true);
+  }
+
+  function renderTelemetry(d: Comparison) {
+    const codes = d.drivers.map((dr) => dr.code);
+    const dist = d.distance;
+    const t = codes.map((c) => d.telemetry[c]);
+    const pair = (arr: number[]) => arr.map((v, k) => [dist[k], v]);
+
+    const panels = [
+      { name: 'Speed (km/h)', top: 28, height: 200 },
+      { name: 'Throttle (%)', top: 268, height: 90 },
+      { name: 'Braking', top: 398, height: 50 },
+      { name: `Gap of ${codes[1]} to ${codes[0]} (s)`, top: 488, height: 100 },
+    ];
+    const grid = panels.map((p) => ({ left: 52, right: 16, top: p.top, height: p.height }));
+    const xAxis = panels.map((_, i) => ({
+      type: 'value', gridIndex: i, min: 0, max: dist[dist.length - 1],
+      axisLine: { show: false }, axisTick: { show: false }, splitLine: { show: false },
+      axisLabel: i === panels.length - 1
+        ? { color: MUTED, formatter: (v: number) => `${(v / 1000).toFixed(1)} km` }
+        : { show: false },
+      axisPointer: { show: true, label: { show: false }, lineStyle: { color: MUTED, width: 1 } },
+    }));
+    const yBase = (i: number) => ({
+      gridIndex: i, type: 'value', name: panels[i].name, nameLocation: 'end', nameGap: 8,
+      nameTextStyle: { color: MUTED, align: 'left', padding: [0, 0, 0, -52] },
+      axisLabel: { color: MUTED, fontSize: 11 }, splitLine: { lineStyle: { color: GRID_LINE } },
+    });
+    const yAxis = [
+      { ...yBase(0), scale: true },
+      { ...yBase(1), min: 0, max: 100, interval: 50 },
+      { ...yBase(2), min: -0.5, max: 1.5, interval: 0.5, splitLine: { show: false },
+        axisLabel: { color: MUTED, fontSize: 11, formatter: (v: number) => (v === 1 ? codes[0] : v === 0 ? codes[1] : '') } },
+      { ...yBase(3), scale: true },
+    ];
+    const line = (name: string, data: unknown[], i: number, axis: number, extra = {}) => ({
+      name, type: 'line', xAxisIndex: axis, yAxisIndex: axis, data, showSymbol: false,
+      lineStyle: { width: 2, color: COLORS[i] }, itemStyle: { color: COLORS[i] }, ...extra,
+    });
+
+    const series = [
+      ...codes.map((c, i) => line(c, pair(t[i].speed), i, 0)),
+      ...codes.map((c, i) => line(c, pair(t[i].throttle), i, 1, { lineStyle: { width: 1.5, color: COLORS[i] } })),
+      // Braking as a lane per driver: a thick bar wherever the brake is on.
+      ...codes.map((c, i) => line(c, t[i].brake.map((v, k) => (v ? [dist[k], i === 0 ? 1 : 0] : '-')), i, 2,
+        { connectNulls: false, lineStyle: { width: 10, color: COLORS[i], cap: 'butt' } })),
+      { name: 'Gap', type: 'line', xAxisIndex: 3, yAxisIndex: 3, data: pair(d.gap), showSymbol: false,
+        lineStyle: { width: 2, color: NEUTRAL }, itemStyle: { color: NEUTRAL },
+        areaStyle: { color: 'rgba(152,162,173,0.12)' },
+        markLine: { silent: true, symbol: 'none', label: { show: false }, lineStyle: { color: GRID_LINE, type: 'solid' }, data: [{ yAxis: 0 }] } },
+    ];
+
+    telChart.setOption({
+      animation: false,
+      textStyle: { fontFamily: 'Inter, system-ui, sans-serif' },
+      grid, xAxis, yAxis, series,
+      axisPointer: { link: [{ xAxisIndex: 'all' }] },
+      dataZoom: [{ type: 'inside', xAxisIndex: panels.map((_, i) => i), filterMode: 'none' }],
+      tooltip: {
+        trigger: 'axis', backgroundColor: '#161b22', borderColor: '#262d36', borderWidth: 1,
+        textStyle: { color: TEXT, fontSize: 13 }, axisPointer: { type: 'line' },
+        formatter: (params: { dataIndex: number }[]) => {
+          if (!params.length) return '';
+          // Find nearest grid index from the hovered distance.
+          const idx = params[0].dataIndex;
+          const k = Math.max(0, Math.min(dist.length - 1, idx));
+          const rows = codes.map((c, i) => `
+            <tr>
+              <td><span style="display:inline-block;width:10px;height:3px;border-radius:2px;background:${COLORS[i]};margin-right:6px;vertical-align:middle"></span><b>${c}</b></td>
+              <td style="padding-left:12px;text-align:right">${t[i].speed[k].toFixed(0)} km/h</td>
+              <td style="padding-left:12px;text-align:right">${t[i].throttle[k]}%</td>
+              <td style="padding-left:12px">${t[i].brake[k] ? 'brake' : ''}</td>
+              <td style="padding-left:12px">G${t[i].gear[k]}</td>
+            </tr>`).join('');
+          return `<div style="color:${MUTED};margin-bottom:4px">${(dist[k] / 1000).toFixed(2)} km into the lap</div>
+            <table style="font-variant-numeric:tabular-nums">${rows}</table>
+            <div style="margin-top:6px;color:${MUTED}">Gap ${codes[1]} to ${codes[0]}: <span style="color:${TEXT}">${fmtGap(d.gap[k])}</span></div>`;
+        },
+      },
+    }, true);
+  }
+
+  async function load(item: IndexItem) {
+    select.disabled = true;
+    try {
+      const res = await fetch(item.file);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const d: Comparison = await res.json();
+      body.hidden = false;
+      renderSummary(d);
+      renderTrack(d);
+      renderTelemetry(d);
+      trackChart.resize();
+      telChart.resize();
+    } catch (err) {
+      console.error('Could not load comparison', err);
+    } finally {
+      select.disabled = false;
+    }
+  }
+
+  async function init() {
+    let index: IndexItem[] = [];
+    try {
+      const res = await fetch('/data/f1/index.json');
+      if (res.ok) index = await res.json();
+    } catch { /* no data yet */ }
+
+    if (!index.length) {
+      select.closest('.f1-controls')!.setAttribute('hidden', '');
+      empty.hidden = false;
+      return;
+    }
+    select.innerHTML = index.map((it) => `<option value="${it.id}">${it.label}</option>`).join('');
+    select.addEventListener('change', () => load(index.find((it) => it.id === select.value)!));
+    load(index[0]);
+  }
+
+  init();
+</script>

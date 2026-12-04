@@ -1,6 +1,6 @@
 // Edit this file first: everything personal on the site comes from here.
 export const site = {
-  name: 'Francisco Valerio',
+  name: 'Franz',
   role: 'Data Scientist · ML · Cloud',
   tagline:
     'I turn messy data into dashboards, models and services people can actually use — from F1 telemetry to Mexico’s electricity market.',

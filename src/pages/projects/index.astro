@@ -1,0 +1,37 @@
+---
+import { getCollection } from 'astro:content';
+import Base from '../../layouts/Base.astro';
+import ProjectCard from '../../components/ProjectCard.astro';
+
+const projects = (await getCollection('projects')).sort((a, b) => a.data.order - b.data.order);
+const categories = ['All', ...new Set(projects.map((p) => p.data.category))];
+---
+<Base title="Projects" description="Dashboards, ML models and cloud services I've built.">
+  <div class="eyebrow">Portfolio</div>
+  <h1>Projects</h1>
+  <p class="lead">Dashboards, models and small services — each with the data, approach and code behind it.</p>
+
+  <div class="filters" role="group" aria-label="Filter by category">
+    {categories.map((c, i) => (
+      <button type="button" data-filter={c} aria-pressed={i === 0 ? 'true' : 'false'}>{c}</button>
+    ))}
+  </div>
+
+  <div class="grid" id="project-grid">
+    {projects.map((p) => <ProjectCard project={p} />)}
+  </div>
+</Base>
+
+<script>
+  const buttons = document.querySelectorAll<HTMLButtonElement>('[data-filter]');
+  const cards = document.querySelectorAll<HTMLElement>('#project-grid .card');
+  buttons.forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const f = btn.dataset.filter;
+      buttons.forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+      cards.forEach((card) => {
+        card.style.display = f === 'All' || card.dataset.category === f ? '' : 'none';
+      });
+    }),
+  );
+</script>

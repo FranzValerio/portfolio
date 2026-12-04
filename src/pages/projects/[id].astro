@@ -1,0 +1,38 @@
+---
+import { getCollection, render } from 'astro:content';
+import Base from '../../layouts/Base.astro';
+
+export async function getStaticPaths() {
+  const projects = await getCollection('projects');
+  return projects.map((project) => ({ params: { id: project.id }, props: { project } }));
+}
+
+const { project } = Astro.props;
+const { Content } = await render(project);
+const { title, summary, category, status, stack, repo, demo } = project.data;
+const statusLabel = { live: 'Live', 'in-progress': 'In progress', planned: 'Planned' }[status];
+---
+<Base title={title} description={summary}>
+  <a href="/projects/">← All projects</a>
+  <div style="display:flex; gap:12px; align-items:center; margin:28px 0 12px;">
+    <span class="tag">{category}</span>
+    <span class={`status ${status}`}>{statusLabel}</span>
+  </div>
+  <h1>{title}</h1>
+  <p class="lead">{summary}</p>
+  <ul class="stack" style="margin-top:16px;">{stack.map((s) => <li>{s}</li>)}</ul>
+
+  {(repo || demo) && (
+    <div class="actions">
+      {demo && <a class="btn primary" href={demo}>Open demo</a>}
+      {repo && <a class="btn" href={repo} target="_blank" rel="noopener">View code</a>}
+    </div>
+  )}
+
+  <!-- The interactive dashboard for each project will go here. -->
+  <div class="demo-slot" id="demo">Interactive demo coming soon.</div>
+
+  <article class="prose">
+    <Content />
+  </article>
+</Base>

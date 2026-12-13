@@ -10,6 +10,8 @@ export const site = {
     github: 'https://github.com/FranzValerio',
     linkedin: 'https://www.linkedin.com/in/pkauu15',
   },
+  // CloudFront address of the F1 data (output `DataUrl` of infra/f1-data.yaml), no trailing slash.
+  f1DataUrl: 'https://d1y74ok6ri2jc9.cloudfront.net',
   skills: {
     'Data & analysis': ['Python', 'pandas', 'SQL', 'Plotly', 'Power BI'],
     'Machine learning': ['scikit-learn', 'TensorFlow', 'time-series forecasting'],

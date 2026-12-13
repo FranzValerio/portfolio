@@ -3,7 +3,7 @@ title: F1 Telemetry & Race Pace Explorer
 summary: Compare two drivers' fastest laps corner by corner, and see how tyre wear shaped each stint.
 category: F1
 status: in-progress
-stack: [Python, FastF1, pandas, ECharts, S3]
+stack: [Python, NumPy, ECharts, S3, CloudFront, CloudFormation]
 order: 1
 ---
 
@@ -13,14 +13,13 @@ Where exactly does one driver gain time over another — braking later, carrying
 
 ## Data
 
-- **FastF1** for lap timing and car telemetry (speed, throttle, brake, gear).
-- **Jolpica F1 API** for results and historical context.
+- **[OpenF1](https://openf1.org)** (CC BY-NC-SA 4.0) for lap times, tyre stints and car telemetry (speed, throttle, brake, gear, position).
 
 ## Approach
 
-1. A Python script pulls a session with FastF1 and picks each driver's fastest lap.
-2. Telemetry is aligned by distance around the lap, so both traces line up corner by corner.
-3. The output is exported as small JSON files to `/data`, and the page draws them in the browser.
+1. A Python script pulls every session of a season and finds each driver's fastest lap, leaving out laps the stewards deleted.
+2. Telemetry is aligned by distance around the lap and pinned to the sector lines, so both traces line up corner by corner and the gap matches official times at those lines.
+3. Each driver's lap is one small JSON file in a private S3 bucket, served by CloudFront. The browser downloads only the two laps you pick and compares them itself, so there is no server to run.
 
 ## What's next
 

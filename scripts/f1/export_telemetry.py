@@ -1,175 +1,344 @@
 """
-Export two drivers' fastest-lap telemetry from a session into a small JSON file
-that the portfolio's F1 Telemetry page reads.
+Export F1 sessions from the OpenF1 API into small static JSON files, ready to upload to S3.
 
 Usage (from the portfolio folder):
-    python scripts/f1/export_telemetry.py --year 2026 --event "Mexico City" --session Q
-    python scripts/f1/export_telemetry.py --year 2026 --event Monaco --session Q --drivers LEC NOR
+    python scripts/f1/export_telemetry.py --year 2025                       whole season
+    python scripts/f1/export_telemetry.py --year 2025 --event Monaco        one weekend
+    python scripts/f1/export_telemetry.py --year 2025 --event Monaco --session Q
 
-Writes:
-    public/data/f1/<year>-<event>-<session>.json   the lap comparison
-    public/data/f1/index.json                      list of available comparisons
+Writes to .f1-data/ (not committed; scripts/f1/upload.sh sends it to S3):
+    index.json                                  every season, event and session available
+    <year>/<event>/<session>/session.json       session details and its drivers, fastest first
+    <year>/<event>/<session>/laps.json          every lap: times, sectors, tyres, stints
+    <year>/<event>/<session>/tel/<DRIVER>.json  telemetry of that driver's fastest lap
+
+Sessions already exported are skipped, so an interrupted run can simply be restarted.
+A whole season takes a few hours because the free API allows 30 requests per minute.
+Data: OpenF1 (https://openf1.org), CC BY-NC-SA 4.0: keep the attribution, non-commercial use only.
 """
 
 from __future__ import annotations
 
 import argparse
+import gzip
+import hashlib
 import json
 import re
-from datetime import datetime, timezone
+import time
+import traceback
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import fastf1
 import numpy as np
-import pandas as pd
+import requests
 
 ROOT = Path(__file__).resolve().parents[2]
-OUT_DIR = ROOT / "public" / "data" / "f1"
-CACHE_DIR = ROOT / ".fastf1-cache"
+OUT_DIR = ROOT / ".f1-data"
+CACHE_DIR = ROOT / ".openf1-cache"
 
-GRID_STEP_M = 5          # resample every 5 metres around the lap
-MINI_SECTORS = 25        # track map is split into this many pieces
+API = "https://api.openf1.org/v1"
+SECONDS_PER_REQUEST = 2.1    # free tier: 30 requests per minute
+
+GRID_STEP_M = 5              # resample every 5 metres around the lap
+MAX_LENGTH_MISMATCH = 0.03   # drop laps whose measured length is >3% off (broken telemetry)
+MAX_SAMPLE_GAP_S = 2.0       # drop laps with a longer hole in the telemetry
+
+SESSION_CODES = {
+    "Practice 1": "fp1", "Practice 2": "fp2", "Practice 3": "fp3",
+    "Sprint Qualifying": "sq", "Sprint": "s", "Qualifying": "q", "Race": "r",
+}
+
+_last_request = 0.0
+
+
+def api(endpoint: str, *filters: str, cache: bool = True) -> list[dict]:
+    """GET an OpenF1 endpoint. Filters are raw, e.g. "session_key=9975" or "date>=2025-05-24T15:00"."""
+    global _last_request
+    url = f"{API}/{endpoint}?{'&'.join(filters)}"
+    cached = CACHE_DIR / f"{hashlib.sha1(url.encode()).hexdigest()}.json.gz"
+    if cache and cached.exists():
+        return json.loads(gzip.decompress(cached.read_bytes()))
+
+    for attempt in range(6):
+        time.sleep(max(0.0, _last_request + SECONDS_PER_REQUEST - time.monotonic()))
+        _last_request = time.monotonic()
+        try:
+            response = requests.get(url, timeout=90)
+        except requests.RequestException as err:
+            problem = str(err)
+        else:
+            if response.status_code == 404:   # OpenF1's answer for "no rows"
+                return []
+            if response.ok:
+                rows = response.json()
+                if cache and rows:
+                    CACHE_DIR.mkdir(exist_ok=True)
+                    cached.write_bytes(gzip.compress(response.content))
+                return rows
+            problem = f"HTTP {response.status_code}"
+            if response.status_code != 429 and response.status_code < 500:
+                break
+        time.sleep(10 * (attempt + 1))
+    raise RuntimeError(f"{endpoint}: {problem}")
 
 
 def slugify(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
 
 
-def fmt_laptime(td: pd.Timedelta) -> str:
-    total = td.total_seconds()
-    minutes, seconds = divmod(total, 60)
-    return f"{int(minutes)}:{seconds:06.3f}"
+def write_json(path: Path, payload) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, separators=(",", ":"), allow_nan=False))
 
 
-def on_grid(tel: pd.DataFrame, column: str, grid: np.ndarray) -> np.ndarray:
-    return np.interp(grid, tel["Distance"].to_numpy(), tel[column].astype(float).to_numpy())
+def deleted_laps(messages: list[dict]) -> set[tuple[int, float]]:
+    """(driver number, lap time) of laps removed by the stewards, read from race control messages."""
+    deleted = set()
+    for message in messages:
+        match = re.search(r"CAR (\d+) .*?TIME (?:(\d+):)?(\d+\.\d+) (DELETED|REINSTATED)", message["message"] or "")
+        if match:
+            number, minutes, secs, action = match.groups()
+            lap = (int(number), round(int(minutes or 0) * 60 + float(secs), 3))
+            (deleted.add if action == "DELETED" else deleted.discard)(lap)
+    return deleted
 
 
-def pick_drivers(session, requested: list[str] | None) -> list[str]:
-    if requested:
-        return [d.upper() for d in requested]
-    # Default: the two fastest drivers of the session.
-    fastest = (
-        session.laps.pick_quicklaps()
-        .groupby("Driver")["LapTime"].min()
-        .sort_values()
-    )
-    return list(fastest.index[:2])
+def lap_telemetry(session_key: int, lap: dict) -> dict | None:
+    """Samples of one lap, starting at time 0, with the distance covered. None if incomplete."""
+    start = datetime.fromisoformat(lap["date_start"])
+    duration = lap["lap_duration"]
+    window = [
+        f"session_key={session_key}", f"driver_number={lap['driver_number']}",
+        f"date>={(start - timedelta(seconds=1)).strftime('%Y-%m-%dT%H:%M:%S.%f')}",
+        f"date<={(start + timedelta(seconds=duration + 1)).strftime('%Y-%m-%dT%H:%M:%S.%f')}",
+    ]
 
+    def samples(endpoint):
+        rows = {(datetime.fromisoformat(r["date"]) - start).total_seconds(): r for r in api(endpoint, *window)}
+        return [(t, rows[t]) for t in sorted(rows)]
 
-def driver_info(session, code: str, lap) -> dict:
-    info = session.get_driver(code)
-    tel = lap.get_car_data()
+    # 104 is the feed's "no signal" value for throttle and brake.
+    car = [(t, r) for t, r in samples("car_data")
+           if None not in (r["speed"], r["throttle"], r["brake"], r["n_gear"]) and r["throttle"] <= 100]
+    position = [(t, r) for t, r in samples("location")
+                if r["x"] is not None and r["y"] is not None and (r["x"], r["y"]) != (0, 0)]
+
+    for rows in (car, position):
+        times = np.array([0.0] + [t for t, _ in rows if 0 < t < duration] + [duration])
+        if np.diff(times).max() > MAX_SAMPLE_GAP_S:
+            return None
+
+    car_time = np.array([t for t, _ in car])
+    # Add exact start and finish points, interpolated from the samples either side.
+    t = np.concatenate([[0.0], car_time[(car_time > 0) & (car_time < duration)], [duration]])
+
+    def column(rows, key):
+        return np.interp(t, [x for x, _ in rows], [float(r[key]) for _, r in rows])
+
+    speed = column(car, "speed")
+    metres = np.diff(t) * (speed[1:] + speed[:-1]) / 2 / 3.6
     return {
-        "code": code,
-        "name": str(info.get("FullName", code)),
-        "team": str(info.get("TeamName", "")),
-        "lapTime": fmt_laptime(lap["LapTime"]),
-        "lapSeconds": round(lap["LapTime"].total_seconds(), 3),
-        "topSpeed": int(tel["Speed"].max()),
-        "fullThrottlePct": round(float((tel["Throttle"] >= 98).mean() * 100), 1),
-        "sectors": [
-            round(lap[s].total_seconds(), 3) if pd.notna(lap[s]) else None
-            for s in ("Sector1Time", "Sector2Time", "Sector3Time")
-        ],
+        "time": t, "distance": np.concatenate([[0.0], np.cumsum(metres)]), "speed": speed,
+        "throttle": column(car, "throttle"), "brake": column(car, "brake") / 100,
+        "gear": column(car, "n_gear"), "x": column(position, "x"), "y": column(position, "y"),
     }
+
+
+def timing_lines(lap: dict, tel: dict) -> list[float] | None:
+    """Distance this lap had covered at the end of sector 1, sector 2 and the lap."""
+    s1, s2 = lap["duration_sector_1"], lap["duration_sector_2"]
+    if s1 is None or s2 is None:
+        return None
+    return np.interp([s1, s1 + s2, lap["lap_duration"]], tel["time"], tel["distance"]).tolist()
+
+
+def telemetry_payload(tel: dict, own_lines: list[float] | None, lines: list[float]) -> dict:
+    # Distance is integrated from speed, so it drifts by a few metres per lap. Stretch each sector
+    # so every lap crosses the timing lines at the same distance: traces line up, and the gap
+    # between two drivers matches the official sector and lap times at those points.
+    lap_length = lines[-1]
+    if own_lines is None:
+        own_lines, lines = [tel["distance"][-1]], [lap_length]
+    distance = np.interp(tel["distance"], [0.0, *own_lines], [0.0, *lines])
+    grid = np.append(np.arange(0, lap_length, GRID_STEP_M), lap_length)
+
+    def on_grid(key, decimals=0):
+        out = np.round(np.interp(grid, distance, tel[key]), decimals)
+        return out.tolist() if decimals else out.astype(int).tolist()
+
+    return {
+        "distance": np.round(grid).astype(int).tolist(),
+        "time": on_grid("time", 3), "speed": on_grid("speed", 1), "throttle": on_grid("throttle"),
+        "brake": on_grid("brake"), "gear": on_grid("gear"), "x": on_grid("x"), "y": on_grid("y"),
+    }
+
+
+def laps_payload(laps: list[dict], stints: list[dict], codes: dict[int, str], deleted: set) -> dict:
+    """Column-oriented table of every lap (smaller than a list of objects)."""
+    def stint_of(lap):
+        for stint in stints:
+            if (stint["driver_number"] == lap["driver_number"] and stint["lap_start"] is not None
+                    and stint["lap_end"] is not None
+                    and stint["lap_start"] <= lap["lap_number"] <= stint["lap_end"]):
+                return stint
+        return {}
+
+    laps = sorted(laps, key=lambda lap: (codes[lap["driver_number"]], lap["lap_number"]))
+    on = [stint_of(lap) for lap in laps]
+    return {
+        "driver": [codes[lap["driver_number"]] for lap in laps],
+        "lap": [lap["lap_number"] for lap in laps],
+        "lapTime": [lap["lap_duration"] for lap in laps],
+        "sector1": [lap["duration_sector_1"] for lap in laps],
+        "sector2": [lap["duration_sector_2"] for lap in laps],
+        "sector3": [lap["duration_sector_3"] for lap in laps],
+        "stint": [stint.get("stint_number") for stint in on],
+        "compound": [stint.get("compound") for stint in on],
+        "tyreAge": [
+            stint["tyre_age_at_start"] + lap["lap_number"] - stint["lap_start"]
+            if stint.get("tyre_age_at_start") is not None else None
+            for lap, stint in zip(laps, on)
+        ],
+        "pitOut": [bool(lap["is_pit_out_lap"]) for lap in laps],
+        "deleted": [(lap["driver_number"], lap["lap_duration"]) in deleted for lap in laps],
+    }
+
+
+def export_session(session: dict, event_name: str, out: Path) -> None:
+    key = f"session_key={session['session_key']}"
+    people = {d["driver_number"]: d for d in api("drivers", key)}
+    codes = {number: d["name_acronym"] for number, d in people.items()}
+    laps = [lap for lap in api("laps", key) if lap["driver_number"] in codes]
+    stints = api("stints", key)
+    deleted = deleted_laps(api("race_control", key))
+    if not laps:
+        raise RuntimeError("no laps available")
+
+    found = []
+    for number, code in codes.items():
+        timed = [lap for lap in laps if lap["driver_number"] == number and lap["lap_duration"]
+                 and lap["date_start"] and (number, lap["lap_duration"]) not in deleted]
+        if not timed:
+            continue
+        lap = min(timed, key=lambda item: item["lap_duration"])
+        tel = lap_telemetry(session["session_key"], lap)
+        if tel is None:
+            print(f"    {code}: incomplete telemetry, skipped", flush=True)
+            continue
+        found.append((lap, tel))
+    if not found:
+        raise RuntimeError("no driver has usable telemetry")
+
+    found.sort(key=lambda item: item[0]["lap_duration"])
+    lap_length = float(np.median([tel["distance"][-1] for _, tel in found]))
+    measured = [timing_lines(lap, tel) for lap, tel in found]
+    complete = [m for m in measured if m]
+    lines = [*np.median(complete, axis=0)[:2].tolist(), lap_length] if complete else [lap_length]
+    table = laps_payload(laps, stints, codes, deleted)
+    compounds = dict(zip(zip(table["driver"], table["lap"]), table["compound"]))
+
+    drivers = []
+    for (lap, tel), own_lines in zip(found, measured):
+        person = people[lap["driver_number"]]
+        code = person["name_acronym"]
+        if abs(tel["distance"][-1] / lap_length - 1) > MAX_LENGTH_MISMATCH:
+            print(f"    {code}: telemetry does not match the lap length, skipped", flush=True)
+            continue
+        write_json(out / "tel" / f"{code}.json", telemetry_payload(tel, own_lines, lines))
+        drivers.append({
+            "code": code,
+            "name": (person["full_name"] or code).title(),
+            "team": person["team_name"] or "",
+            "lapNumber": lap["lap_number"],
+            "lapSeconds": lap["lap_duration"],
+            "sectors": [lap[f"duration_sector_{n}"] for n in (1, 2, 3)],
+            "compound": compounds.get((code, lap["lap_number"])),
+            "topSpeed": int(tel["speed"].max()),
+        })
+
+    write_json(out / "laps.json", table)
+    # Written last: its presence marks the session as complete.
+    write_json(out / "session.json", {
+        "year": session["year"],
+        "event": event_name,
+        "circuit": session["circuit_short_name"],
+        "session": session["session_name"],
+        "date": session["date_start"][:10],
+        "source": "OpenF1",
+        "license": "CC BY-NC-SA 4.0",
+        "drivers": drivers,
+    })
+
+
+def build_index() -> int:
+    """Rebuild index.json from the sessions on disk. Returns the number of sessions."""
+    order = list(SESSION_CODES.values())
+    events: dict[tuple[int, str], dict] = {}
+    count = 0
+    for file in OUT_DIR.glob("*/*/*/session.json"):
+        meta = json.loads(file.read_text())
+        folder = file.parent.relative_to(OUT_DIR)
+        entry = events.setdefault((meta["year"], folder.parts[1]), {
+            "name": meta["event"], "circuit": meta["circuit"], "date": meta["date"], "sessions": [],
+        })
+        entry["date"] = max(entry["date"], meta["date"])
+        entry["sessions"].append({"code": folder.parts[2], "name": meta["session"], "path": folder.as_posix()})
+        count += 1
+
+    seasons: dict[int, list] = {}
+    for (year, _), entry in events.items():
+        entry["sessions"].sort(key=lambda s: order.index(s["code"]))
+        seasons.setdefault(year, []).append(entry)
+    write_json(OUT_DIR / "index.json", {"seasons": [
+        {"year": year, "events": sorted(seasons[year], key=lambda e: e["date"])}
+        for year in sorted(seasons, reverse=True)
+    ]})
+    return count
+
+
+def sessions_to_export(year: int, event_filter: str | None, session_code: str | None):
+    names = {m["meeting_key"]: m["meeting_name"] for m in api("meetings", f"year={year}", cache=False)}
+    finished_before = datetime.now(timezone.utc) - timedelta(hours=1)
+    sessions = api("sessions", f"year={year}", cache=False)
+    for session in sorted(sessions, key=lambda s: s["date_start"]):
+        name = names.get(session["meeting_key"], "")
+        code = SESSION_CODES.get(session["session_name"])
+        if code is None or session.get("is_cancelled") or (session_code and code != session_code):
+            continue
+        if "testing" in name.lower() or (event_filter and slugify(event_filter) not in slugify(name)):
+            continue
+        if datetime.fromisoformat(session["date_end"]) > finished_before:
+            continue
+        yield session, name, OUT_DIR / str(year) / slugify(name) / code
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--year", type=int, required=True)
-    parser.add_argument("--event", required=True, help='Grand Prix name or round, e.g. "Mexico City" or 20')
-    parser.add_argument("--session", default="Q", help="FP1, FP2, FP3, SQ, S, Q or R (default Q)")
-    parser.add_argument("--drivers", nargs=2, metavar=("A", "B"), help="Three-letter codes, e.g. VER NOR")
+    parser.add_argument("--year", type=int, required=True, help="2023 or later")
+    parser.add_argument("--event", help='part of the Grand Prix name, e.g. "Mexico City". Default: all')
+    parser.add_argument("--session", type=str.lower, choices=list(SESSION_CODES.values()), help="Default: all")
+    parser.add_argument("--force", action="store_true", help="export again even if already on disk")
     args = parser.parse_args()
 
-    CACHE_DIR.mkdir(exist_ok=True)
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    fastf1.Cache.enable_cache(str(CACHE_DIR))
+    failed = []
+    for session, event_name, out in sessions_to_export(args.year, args.event, args.session):
+        label = f"{args.year} {event_name} · {session['session_name']}"
+        if (out / "session.json").exists() and not args.force:
+            print(f"skip  {label}", flush=True)
+            continue
+        started = time.monotonic()
+        try:
+            export_session(session, event_name, out)
+            print(f"done  {label} ({time.monotonic() - started:.0f}s)", flush=True)
+        except Exception as err:   # keep going: one bad session must not stop the season
+            traceback.print_exc()
+            print(f"FAIL  {label}: {err}", flush=True)
+            failed.append(label)
+        build_index()
 
-    event = int(args.event) if str(args.event).isdigit() else args.event
-    session = fastf1.get_session(args.year, event, args.session)
-    session.load(laps=True, telemetry=True, weather=False, messages=False)
-
-    code_a, code_b = pick_drivers(session, args.drivers)
-    lap_a = session.laps.pick_drivers(code_a).pick_fastest()
-    lap_b = session.laps.pick_drivers(code_b).pick_fastest()
-    if lap_a is None or lap_b is None or pd.isna(lap_a["LapTime"]) or pd.isna(lap_b["LapTime"]):
-        raise SystemExit(f"No valid timed lap for {code_a} or {code_b} in this session.")
-
-    # Reference = the faster of the two, so the gap line reads "how far behind is B".
-    if lap_b["LapTime"] < lap_a["LapTime"]:
-        code_a, code_b, lap_a, lap_b = code_b, code_a, lap_b, lap_a
-
-    tel_a = lap_a.get_telemetry()
-    tel_b = lap_b.get_telemetry()
-
-    lap_len = float(min(tel_a["Distance"].max(), tel_b["Distance"].max()))
-    grid = np.arange(0, lap_len, GRID_STEP_M)
-
-    # Gap of B to A along the lap (seconds, positive = B behind): compare how long
-    # each driver took to reach the same point on track.
-    def elapsed(tel):
-        seconds = tel["Time"].dt.total_seconds().to_numpy()
-        return np.interp(grid, tel["Distance"].to_numpy(), seconds - seconds[0])
-
-    gap = elapsed(tel_b) - elapsed(tel_a)
-
-    def channels(tel):
-        return {
-            "speed": np.round(on_grid(tel, "Speed", grid), 1).tolist(),
-            "throttle": np.round(on_grid(tel, "Throttle", grid), 0).astype(int).tolist(),
-            "brake": (on_grid(tel, "Brake", grid) > 0.5).astype(int).tolist(),
-            "gear": np.round(on_grid(tel, "nGear", grid)).astype(int).tolist(),
-        }
-
-    # Track map: who was faster through each mini-sector (gap shrinking = B faster).
-    edges = np.linspace(0, len(grid) - 1, MINI_SECTORS + 1).astype(int)
-    faster = []
-    for start, end in zip(edges[:-1], edges[1:]):
-        faster.append(code_b if gap[end] < gap[start] else code_a)
-
-    payload = {
-        "id": f"{args.year}-{slugify(str(session.event['EventName']))}-{args.session.lower()}",
-        "year": args.year,
-        "event": str(session.event["EventName"]),
-        "circuit": str(session.event.get("Location", "")),
-        "session": str(session.name),
-        "date": str(session.date.date()) if session.date is not None else None,
-        "generated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ"),
-        "source": "FastF1 (Formula 1 live timing data)",
-        "gridStepM": GRID_STEP_M,
-        "drivers": [driver_info(session, code_a, lap_a), driver_info(session, code_b, lap_b)],
-        "distance": np.round(grid, 0).astype(int).tolist(),
-        "telemetry": {code_a: channels(tel_a), code_b: channels(tel_b)},
-        "gap": np.round(gap, 3).tolist(),
-        "track": {
-            "x": np.round(on_grid(tel_a, "X", grid), 0).astype(int).tolist(),
-            "y": np.round(on_grid(tel_a, "Y", grid), 0).astype(int).tolist(),
-            "miniSectorEdges": edges.tolist(),
-            "faster": faster,
-        },
-    }
-
-    out_file = OUT_DIR / f"{payload['id']}.json"
-    out_file.write_text(json.dumps(payload, separators=(",", ":")))
-
-    # Keep a list of every exported comparison for the page's dropdown.
-    index_file = OUT_DIR / "index.json"
-    index = json.loads(index_file.read_text()) if index_file.exists() else []
-    index = [item for item in index if item["id"] != payload["id"]]
-    index.append({
-        "id": payload["id"],
-        "label": f"{payload['year']} {payload['event']} · {payload['session']} · {code_a} vs {code_b}",
-        "file": f"/data/f1/{out_file.name}",
-        "date": payload["date"],
-    })
-    index.sort(key=lambda item: item["date"] or "", reverse=True)
-    index_file.write_text(json.dumps(index, indent=2))
-
-    kb = out_file.stat().st_size / 1024
-    print(f"Wrote {out_file.relative_to(ROOT)} ({kb:.0f} KB): {code_a} {payload['drivers'][0]['lapTime']} "
-          f"vs {code_b} {payload['drivers'][1]['lapTime']}")
+    print(f"\n{build_index()} sessions available in {OUT_DIR.relative_to(ROOT)}/")
+    if failed:
+        raise SystemExit("Failed (run again to retry):\n  " + "\n  ".join(failed))
 
 
 if __name__ == "__main__":

@@ -42,6 +42,7 @@ SECONDS_PER_REQUEST = 2.1    # free tier: 30 requests per minute
 GRID_STEP_M = 5              # resample every 5 metres around the lap
 MAX_LENGTH_MISMATCH = 0.03   # drop laps whose measured length is >3% off (broken telemetry)
 MAX_SAMPLE_GAP_S = 2.0       # drop laps with a longer hole in the telemetry
+MIN_SPEED_KMH = 20           # slower than any corner: the speed signal dropped out
 
 SESSION_CODES = {
     "Practice 1": "fp1", "Practice 2": "fp2", "Practice 3": "fp3",
@@ -136,6 +137,8 @@ def lap_telemetry(session_key: int, lap: dict) -> dict | None:
         return np.interp(t, [x for x, _ in rows], [float(r[key]) for _, r in rows])
 
     speed = column(car, "speed")
+    if speed.min() < MIN_SPEED_KMH:
+        return None
     metres = np.diff(t) * (speed[1:] + speed[:-1]) / 2 / 3.6
     return {
         "time": t, "distance": np.concatenate([[0.0], np.cumsum(metres)]), "speed": speed,
@@ -147,7 +150,8 @@ def lap_telemetry(session_key: int, lap: dict) -> dict | None:
 def timing_lines(lap: dict, tel: dict) -> list[float] | None:
     """Distance this lap had covered at the end of sector 1, sector 2 and the lap."""
     s1, s2 = lap["duration_sector_1"], lap["duration_sector_2"]
-    if s1 is None or s2 is None:
+    s3 = lap["duration_sector_3"]
+    if None in (s1, s2, s3) or abs(s1 + s2 + s3 - lap["lap_duration"]) > 0.01:   # missing or inconsistent
         return None
     return np.interp([s1, s1 + s2, lap["lap_duration"]], tel["time"], tel["distance"]).tolist()
 
